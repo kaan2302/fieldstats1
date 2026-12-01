@@ -1,0 +1,5 @@
+version: 1
+bundleID: ch.fieldstats.kader
+product: FieldStats
+infoPath: Info.plist
+iconPath: Resources/AppIcon.png
