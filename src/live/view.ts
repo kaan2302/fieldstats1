@@ -1,3 +1,4 @@
+import { complete, describe, parseVoice, type Slot, type VoiceEvent, type VoiceResult } from "./voice";
 import { KINDS } from "../domain/coach";
 import type { GoalKind } from "../types";
 import { shortName } from "../domain/privacy";
@@ -198,6 +199,7 @@ function liveRender(): void {
       <button type="button" class="g" data-a="goal"><span>⚽</span>Tor</button><button type="button" class="a" data-a="ag"><span>🥅</span>Gegentor</button>
       <button type="button" class="s" data-a="sub"><span>🔁</span>Wechsel</button><button type="button" class="c" data-a="card"><span>🟨</span>Karte</button>
     </div>
+    <button type="button" class="btn lv-mic" data-a="voice">🎤 Sprachnachricht <small class="muted">z. B. «Tor Remo, Vorlage Lorenzo, Konter»</small></button>
     <div class="two"><div><h3>Auf dem Platz <span style="text-transform:none;letter-spacing:0">· antippen für Aktion</span></h3><div class="pitch" id="lvPitch" style="max-height:440px"><div class="lines"></div><div class="mid"></div><div class="circle"></div><span class="tag" id="lvTag">–</span></div>
       <h3 style="margin-top:10px">Bank <span style="text-transform:none;letter-spacing:0">· antippen zum Einwechseln</span></h3><div class="zone" id="lvBench">${bench.map(chip).join("") || `<span class="small muted">Niemand mehr auf der Bank</span>`}</div></div>
     <div><h3>Ereignisse</h3><div class="list" id="lvEvents">${evList(l)}</div>
@@ -210,6 +212,7 @@ function liveRender(): void {
     ag: agSheet,
     sub: () => subSheet(),
     card: () => cardSheet(),
+    voice: voiceSheet,
   };
   (box as HTMLElement)
     .querySelectorAll<HTMLElement>("[data-a]")
@@ -494,6 +497,124 @@ function cardSheet(who?: string): void {
     );
   if (who) return card(who);
   sheet("Karte – für wen?", pickList(onField(cur(), S.players)), b => onPick(b, card));
+}
+
+// ---- Sprachnachricht
+
+interface SpeechRec {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  start(): void;
+  stop(): void;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onend: (() => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+}
+const SpeechCtor = (): (new () => SpeechRec) | null => {
+  const w = window as unknown as Record<string, unknown>;
+  return (w.SpeechRecognition || w.webkitSpeechRecognition || null) as (new () => SpeechRec) | null;
+};
+
+function voiceSheet(): void {
+  const l = cur(),
+    fieldIds = onField(l, S.players).map(p => p.id),
+    benchIds = benchNow(l, S.players).map(p => p.id);
+  const SR = SpeechCtor();
+  let r: VoiceResult = { ev: null, min: null, choices: [], missing: [] };
+  const chosen: Partial<Record<Slot, string>> = {};
+  sheet(
+    "Sprachnachricht",
+    `${SR ? `<button type="button" class="btn hot lv-rec" id="lsMic">🎤 Antippen und sprechen</button>` : `<p class="small muted">Dieser Browser kann nicht selbst zuhören. Tippe ins Feld und nutze das Mikrofon der Tastatur.</p>`}
+    <label for="lsVoice">Gesagt<textarea id="lsVoice" rows="2" placeholder="z. B. «Tor Remo, Vorlage Lorenzo, Konter» oder «Gegentor nach Ecke»"></textarea></label>
+    <div class="lv-prev" id="lsPrev" aria-live="polite"><span class="muted">Noch nichts erkannt.</span></div>
+    ${minField()}
+    <button type="button" class="btn hot" id="lsSave" disabled>Speichern</button>
+    <p class="small muted" style="margin-top:10px">Erkennt: Tor, Gegentor, Vorlage, Wechsel (raus/rein), Gelb, Rot, Penalty, Konter, Ecke/Freistoss, Minute und Rückennummern. Am besten kurz und auf Hochdeutsch.</p>`,
+    () => {
+      const ev = (): VoiceEvent | null => {
+        if (!r.ev) return null;
+        const e = { ...r.ev };
+        for (const [slot, id] of Object.entries(chosen)) (e as Record<string, unknown>)[slot] = id;
+        return e;
+      };
+      const show = () => {
+        const e = ev();
+        const open = r.choices.filter(c => !chosen[c.slot]);
+        $("lsPrev").innerHTML =
+          `<b>${esc(describe(e, short))}</b>` +
+          open
+            .map(
+              c =>
+                `<div class="small muted" style="margin:8px 0 4px">${{ who: "Welcher Spieler?", ast: "Vorlage von?", out: "Wer geht raus?", inn: "Wer kommt rein?" }[c.slot]}</div><div class="pick">${c.ids
+                  .map(id => `<button type="button" data-ch="${c.slot}|${esc(id)}">${esc(short(id))}</button>`)
+                  .join("")}</div>`,
+            )
+            .join("") +
+          (r.missing.length
+            ? `<div class="small" style="color:var(--loss);margin-top:6px">Fehlt: ${esc(r.missing.join(", "))}</div>`
+            : "");
+        $("lsSave").disabled = !complete(e);
+        ($("lsPrev") as HTMLElement).querySelectorAll<HTMLElement>("[data-ch]").forEach(
+          b =>
+            (b.onclick = () => {
+              const [slot, id] = (b.dataset.ch ?? "").split("|");
+              chosen[slot as Slot] = id;
+              show();
+            }),
+        );
+      };
+      const run = () => {
+        const text = $("lsVoice").value;
+        r = parseVoice(text, S.players, fieldIds, benchIds);
+        for (const k of Object.keys(chosen)) delete chosen[k as Slot];
+        if (r.min) $("lsMin").value = r.min;
+        if (!text.trim()) $("lsPrev").innerHTML = `<span class="muted">Noch nichts erkannt.</span>`;
+        else show();
+      };
+      $("lsVoice").oninput = run;
+      $("lsSave").onclick = () => {
+        const e = ev();
+        if (!complete(e) || !e) return;
+        const second = e.t === "y" && (e.second || l.events.some(x => x.t === "y" && x.who === e.who));
+        const { second: _s, ...clean } = e;
+        if (addEv(e.t === "y" ? clean : e) && second) {
+          // Zweite Gelbe = Platzverweis in derselben Minute
+          l.events.push({ id: uid(), t: "r", who: e.who, min: l.events[l.events.length - 1].min, second: true });
+          liveSave(true);
+          liveRender();
+        }
+      };
+      if (!SR) return;
+      let rec: SpeechRec | null = null;
+      $("lsMic").onclick = () => {
+        if (rec) return rec.stop();
+        rec = new SR();
+        rec.lang = "de-CH";
+        rec.interimResults = true;
+        rec.continuous = false;
+        rec.onresult = e => {
+          $("lsVoice").value = Array.from(e.results)
+            .map(x => x[0].transcript)
+            .join(" ");
+          run();
+        };
+        rec.onerror = e => {
+          if (e.error === "not-allowed")
+            $("lsPrev").innerHTML =
+              `<span class="small" style="color:var(--loss)">Mikrofon nicht erlaubt – in den Browser-Einstellungen freigeben.</span>`;
+        };
+        rec.onend = () => {
+          rec = null;
+          $("lsMic").textContent = "🎤 Nochmals sprechen";
+          $("lsMic").classList.remove("on");
+        };
+        $("lsMic").textContent = "● Hört zu … (antippen zum Stoppen)";
+        $("lsMic").classList.add("on");
+        rec.start();
+      };
+    },
+  );
 }
 
 function playerSheet(id: string): void {
